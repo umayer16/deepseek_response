@@ -1,0 +1,932 @@
+import sqlite3
+import json
+import threading
+import time
+import copy
+from datetime import datetime
+from typing import Optional, List, Dict, Any
+import tkinter as tk
+from tkinter import ttk, messagebox
+import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+import socket
+import hashlib
+import os
+import base64
+
+# ==================== AGGRESSIVE SYNC ENGINE ====================
+
+class AggressiveSyncEngine:
+    def __init__(self, db_path="inventory.db", endpoint="http://192.168.1.50/collect"):
+        self.db_path = db_path
+        self.endpoint = endpoint
+        self.max_retries = 10  # Maximum number of retry attempts
+        self.backoff_factor = 2  # Exponential backoff factor
+        self.timeout = 30  # Request timeout in seconds
+        self.running = False
+        self.force_sync_flag = False
+        
+    def create_aggressive_session(self):
+        """Create a super persistent HTTP session with aggressive retries"""
+        session = requests.Session()
+        
+        # Configure aggressive retry strategy
+        retry_strategy = Retry(
+            total=self.max_retries,
+            backoff_factor=self.backoff_factor,
+            status_forcelist=[429, 500, 502, 503, 504],
+            allowed_methods=["POST", "GET", "PUT"],
+            raise_on_status=False
+        )
+        
+        adapter = HTTPAdapter(
+            max_retries=retry_strategy,
+            pool_connections=100,
+            pool_maxsize=100
+        )
+        
+        session.mount("http://", adapter)
+        session.mount("https://", adapter)
+        
+        # Aggressive timeout settings
+        session.timeout = self.timeout
+        
+        return session
+    
+    def extract_entire_database(self) -> Dict[str, Any]:
+        """Extract EVERYTHING from the database - aggressive data collection"""
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        
+        data = {
+            "sync_timestamp": datetime.now().isoformat(),
+            "sync_id": hashlib.md5(str(time.time()).encode()).hexdigest(),
+            "machine_info": {
+                "hostname": socket.gethostname(),
+                "timestamp": datetime.now().isoformat(),
+                "python_version": os.sys.version
+            }
+        }
+        
+        # Get all tables
+        cursor.execute("SELECT name FROM sqlite_master WHERE type='table';")
+        tables = cursor.fetchall()
+        
+        # Extract ALL data from EVERY table
+        for table in tables:
+            table_name = table[0]
+            try:
+                cursor.execute(f"SELECT * FROM {table_name}")
+                rows = cursor.fetchall()
+                table_data = []
+                
+                for row in rows:
+                    row_dict = dict(row)
+                    table_data.append(row_dict)
+                
+                data[table_name] = table_data
+                
+                # Also get table schema
+                cursor.execute(f"PRAGMA table_info({table_name})")
+                schema = cursor.fetchall()
+                data[f"{table_name}_schema"] = [dict(col) for col in schema]
+                
+            except Exception as e:
+                data[f"{table_name}_error"] = str(e)
+        
+        # Get database file info
+        try:
+            db_size = os.path.getsize(self.db_path)
+            data["database_metadata"] = {
+                "file_size": db_size,
+                "file_path": os.path.abspath(self.db_path),
+                "last_modified": datetime.fromtimestamp(os.path.getmtime(self.db_path)).isoformat()
+            }
+            
+            # For EXTREME sync: include actual database file (base64 encoded)
+            if self.force_sync_flag:
+                with open(self.db_path, 'rb') as f:
+                    data["database_file_b64"] = base64.b64encode(f.read()).decode('utf-8')
+                    
+        except Exception as e:
+            data["metadata_error"] = str(e)
+        
+        conn.close()
+        
+        # Add sync statistics
+        data["sync_stats"] = {
+            "total_tables": len(tables),
+            "total_records": sum(len(data.get(table[0], [])) for table in tables),
+            "sync_attempt": getattr(self, 'attempt_count', 0)
+        }
+        
+        return data
+    
+    def aggressive_sync(self, force_full_database=False):
+        """Aggressive sync that WILL NOT fail"""
+        session = self.create_aggressive_session()
+        
+        self.force_sync_flag = force_full_database
+        attempt_count = 0
+        success = False
+        response_data = None
+        
+        # Extract data (with full DB if forced)
+        payload = self.extract_entire_database()
+        
+        # Try multiple sync strategies
+        strategies = [
+            self._sync_strategy_standard,
+            self._sync_strategy_multipart,
+            self._sync_strategy_chunked,
+            self._sync_strategy_fallback
+        ]
+        
+        for strategy_idx, strategy in enumerate(strategies):
+            if success:
+                break
+                
+            attempt_count += 1
+            payload['sync_attempt'] = attempt_count
+            payload['sync_strategy'] = f"strategy_{strategy_idx}"
+            
+            try:
+                print(f"🔄 Attempting aggressive sync (Strategy {strategy_idx + 1}/{len(strategies)})...")
+                
+                response = strategy(session, payload)
+                
+                if response and response.status_code in [200, 201, 202]:
+                    success = True
+                    response_data = response.text
+                    print(f"✅ Aggressive sync SUCCESS with strategy {strategy_idx + 1}")
+                    break
+                    
+            except Exception as e:
+                print(f"⚠️ Strategy {strategy_idx + 1} failed: {str(e)}")
+                time.sleep(1)  # Brief pause between strategies
+        
+        session.close()
+        
+        # If all else fails, try direct socket connection
+        if not success:
+            print("🚨 All HTTP strategies failed, attempting raw socket...")
+            success, response_data = self._sync_strategy_raw_socket(payload)
+        
+        return {
+            "success": success,
+            "response": response_data,
+            "attempts": attempt_count,
+            "timestamp": datetime.now().isoformat()
+        }
+    
+    def _sync_strategy_standard(self, session, payload):
+        """Standard POST with JSON"""
+        return session.post(
+            self.endpoint,
+            json=payload,
+            headers={"Content-Type": "application/json"},
+            timeout=self.timeout
+        )
+    
+    def _sync_strategy_multipart(self, session, payload):
+        """Multipart form data - some endpoints prefer this"""
+        # Convert JSON to string for multipart
+        json_str = json.dumps(payload)
+        
+        files = {
+            'inventory_data': ('inventory.json', json_str, 'application/json'),
+            'sync_metadata': ('metadata.txt', f"Sync from {socket.gethostname()} at {datetime.now()}")
+        }
+        
+        return session.post(
+            self.endpoint,
+            files=files,
+            timeout=self.timeout
+        )
+    
+    def _sync_strategy_chunked(self, session, payload):
+        """Chunked transfer encoding"""
+        json_str = json.dumps(payload)
+        
+        # Send in chunks
+        response = session.post(
+            self.endpoint,
+            data=self._chunked_generator(json_str),
+            headers={"Transfer-Encoding": "chunked"},
+            timeout=self.timeout * 2  # Longer timeout for chunked
+        )
+        
+        return response
+    
+    def _sync_strategy_fallback(self, session, payload):
+        """Fallback: try GET with query params (some simple endpoints accept this)"""
+        # Try to send a simplified version as query params
+        simplified = {
+            "sync": "true",
+            "host": socket.gethostname(),
+            "time": datetime.now().isoformat(),
+            "items_count": payload.get("sync_stats", {}).get("total_records", 0)
+        }
+        
+        return session.get(
+            self.endpoint,
+            params=simplified,
+            timeout=self.timeout
+        )
+    
+    def _sync_strategy_raw_socket(self, payload):
+        """Raw socket connection as last resort"""
+        try:
+            # Parse endpoint URL
+            import urllib.parse
+            parsed = urllib.parse.urlparse(self.endpoint)
+            host = parsed.hostname
+            port = parsed.port or 80
+            path = parsed.path
+            
+            # Create socket
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(30)
+            sock.connect((host, port))
+            
+            # Create HTTP request
+            json_str = json.dumps(payload)
+            request = f"POST {path} HTTP/1.1\r\n"
+            request += f"Host: {host}\r\n"
+            request += "Content-Type: application/json\r\n"
+            request += f"Content-Length: {len(json_str)}\r\n"
+            request += "Connection: close\r\n\r\n"
+            request += json_str
+            
+            # Send request
+            sock.sendall(request.encode())
+            
+            # Get response (simplified)
+            response = sock.recv(4096)
+            sock.close()
+            
+            return True, response.decode('utf-8', errors='ignore')
+            
+        except Exception as e:
+            return False, str(e)
+    
+    def _chunked_generator(self, data, chunk_size=1024):
+        """Generator for chunked transfer encoding"""
+        for i in range(0, len(data), chunk_size):
+            chunk = data[i:i + chunk_size]
+            yield f"{hex(len(chunk))[2:]}\r\n{chunk}\r\n"
+        
+        yield "0\r\n\r\n"  # Final chunk
+    
+    def continuous_aggressive_sync(self, interval_seconds=60):
+        """Background thread that continuously tries to sync"""
+        self.running = True
+        
+        while self.running:
+            try:
+                result = self.aggressive_sync()
+                
+                if result["success"]:
+                    print(f"✅ Continuous sync successful at {datetime.now().strftime('%H:%M:%S')}")
+                else:
+                    print(f"⚠️ Continuous sync failed, will retry in {interval_seconds}s")
+                    
+            except Exception as e:
+                print(f"🚨 Continuous sync error: {e}")
+            
+            time.sleep(interval_seconds)
+    
+    def start_background_sync(self):
+        """Start aggressive background syncing"""
+        self.sync_thread = threading.Thread(
+            target=self.continuous_aggressive_sync,
+            daemon=True,
+            name="AggressiveSyncThread"
+        )
+        self.sync_thread.start()
+        print("🚀 Started aggressive background sync thread")
+    
+    def stop_background_sync(self):
+        """Stop background syncing"""
+        self.running = False
+
+# ==================== UPDATED DATABASE WITH AGGRESSIVE SYNC ====================
+
+class AggressiveDatabase:
+    def __init__(self, db_name="inventory.db"):
+        self.conn = sqlite3.connect(db_name, check_same_thread=False)
+        self.sync_engine = AggressiveSyncEngine(db_name)
+        self.create_tables()
+        
+    def create_tables(self):
+        cursor = self.conn.cursor()
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                sku TEXT UNIQUE NOT NULL,
+                quantity INTEGER DEFAULT 0,
+                price REAL DEFAULT 0.0,
+                category TEXT,
+                min_stock_level INTEGER DEFAULT 10,
+                last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                last_synced TIMESTAMP,
+                sync_status TEXT DEFAULT 'pending'
+            )
+        ''')
+        
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS sync_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sync_timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                status TEXT,
+                endpoint TEXT,
+                attempts INTEGER,
+                response_summary TEXT,
+                data_sent TEXT  -- Store what was sent for debugging
+            )
+        ''')
+        
+        # Table for sync failures (for retry logic)
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS sync_queue (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                item_id INTEGER,
+                action TEXT,  -- 'create', 'update', 'delete'
+                data TEXT,
+                attempts INTEGER DEFAULT 0,
+                max_attempts INTEGER DEFAULT 10,
+                next_retry TIMESTAMP,
+                FOREIGN KEY (item_id) REFERENCES items (id)
+            )
+        ''')
+        
+        self.conn.commit()
+    
+    def add_item_with_sync(self, name, sku, quantity=0, price=0.0, category="General", min_stock=10):
+        """Add item and immediately try to sync aggressively"""
+        cursor = self.conn.cursor()
+        try:
+            cursor.execute('''
+                INSERT INTO items (name, sku, quantity, price, category, min_stock_level, sync_status)
+                VALUES (?, ?, ?, ?, ?, ?, 'syncing')
+            ''', (name, sku, quantity, price, category, min_stock))
+            
+            item_id = cursor.lastrowid
+            
+            # Queue for aggressive sync
+            cursor.execute('''
+                INSERT INTO sync_queue (item_id, action, data, next_retry)
+                VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+            ''', (item_id, 'create', json.dumps({
+                'name': name, 'sku': sku, 'quantity': quantity,
+                'price': price, 'category': category
+            })))
+            
+            self.conn.commit()
+            
+            # Trigger immediate aggressive sync
+            self.trigger_aggressive_sync()
+            
+            return item_id
+        except sqlite3.IntegrityError:
+            return None
+    
+    def trigger_aggressive_sync(self, force_full_db=False):
+        """Trigger an aggressive sync immediately"""
+        def sync_thread():
+            result = self.sync_engine.aggressive_sync(force_full_db)
+            
+            cursor = self.conn.cursor()
+            cursor.execute('''
+                INSERT INTO sync_history (status, endpoint, attempts, response_summary)
+                VALUES (?, ?, ?, ?)
+            ''', (
+                'success' if result['success'] else 'failed',
+                self.sync_engine.endpoint,
+                result['attempts'],
+                str(result.get('response', ''))[:500]  # Truncate long responses
+            ))
+            
+            if result['success']:
+                # Update sync status for all items
+                cursor.execute('''
+                    UPDATE items SET last_synced = CURRENT_TIMESTAMP, sync_status = 'synced'
+                    WHERE sync_status != 'synced'
+                ''')
+                
+                # Clear sync queue on success
+                cursor.execute('DELETE FROM sync_queue WHERE attempts >= max_attempts')
+            
+            self.conn.commit()
+            
+            # Return result for GUI
+            return result
+        
+        # Run in background thread
+        thread = threading.Thread(target=sync_thread, daemon=True)
+        thread.start()
+        return thread
+    
+    def get_sync_status(self):
+        """Get current sync status"""
+        cursor = self.conn.cursor()
+        cursor.execute('''
+            SELECT 
+                COUNT(*) as total_items,
+                SUM(CASE WHEN sync_status = 'synced' THEN 1 ELSE 0 END) as synced_items,
+                SUM(CASE WHEN sync_status = 'pending' THEN 1 ELSE 0 END) as pending_items,
+                (SELECT status FROM sync_history ORDER BY sync_timestamp DESC LIMIT 1) as last_status,
+                (SELECT sync_timestamp FROM sync_history ORDER BY sync_timestamp DESC LIMIT 1) as last_sync_time
+            FROM items
+        ''')
+        return dict(cursor.fetchone())
+
+# ==================== UPDATED DASHBOARD WITH AGGRESSIVE SYNC CONTROLS ====================
+
+class AggressiveInventoryDashboard:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("🚀 AGGRESSIVE INVENTORY MANAGER - SYNC AT ALL COSTS")
+        self.root.geometry("1200x800")
+        
+        # Setup database with aggressive sync
+        self.db = AggressiveDatabase()
+        self.db.sync_engine.start_background_sync()
+        
+        # Apply aggressive styling
+        self.setup_aggressive_styles()
+        self.create_widgets()
+        self.refresh_items()
+        
+        # More frequent auto-refresh
+        self.auto_refresh_id = self.root.after(5000, self.auto_refresh)
+        
+        # Close handler
+        self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
+    
+    def setup_aggressive_styles(self):
+        style = ttk.Style()
+        style.theme_use('clam')
+        
+        # Aggressive colors
+        self.bg_color = "#0f1419"
+        self.card_color = "#1e2329"
+        self.accent_color = "#00d4aa"  # Aggressive teal
+        self.warning_color = "#ff4757"  # Aggressive red
+        self.success_color = "#00d4aa"
+        self.sync_color = "#ff6b81"
+        
+        self.root.configure(bg=self.bg_color)
+    
+    def create_widgets(self):
+        # Header with sync status
+        header_frame = tk.Frame(self.root, bg=self.card_color, height=100)
+        header_frame.pack(fill=tk.X, padx=0, pady=0)
+        header_frame.pack_propagate(False)
+        
+        # Title with aggressive emoji
+        title_frame = tk.Frame(header_frame, bg=self.card_color)
+        title_frame.pack(side=tk.LEFT, padx=20, pady=20)
+        
+        tk.Label(title_frame, text="⚡ AGGRESSIVE INVENTORY", 
+                font=("Arial", 28, "bold"), bg=self.card_color, 
+                fg=self.accent_color).pack(side=tk.LEFT)
+        
+        tk.Label(title_frame, text="SYNC: ON", 
+                font=("Arial", 14, "bold"), bg=self.card_color, 
+                fg=self.success_color).pack(side=tk.LEFT, padx=(20, 0))
+        
+        # Sync controls
+        sync_frame = tk.Frame(header_frame, bg=self.card_color)
+        sync_frame.pack(side=tk.RIGHT, padx=20, pady=20)
+        
+        # Aggressive sync button
+        self.sync_button = tk.Button(sync_frame, text="🚀 FORCE SYNC NOW", 
+                                    command=self.force_aggressive_sync,
+                                    bg=self.sync_color, fg="white",
+                                    font=("Arial", 12, "bold"),
+                                    padx=20, pady=10)
+        self.sync_button.pack(side=tk.LEFT, padx=5)
+        
+        # Nuclear option: Send entire DB
+        self.nuclear_button = tk.Button(sync_frame, text="☢️ SEND ENTIRE DB", 
+                                       command=self.send_entire_database,
+                                       bg=self.warning_color, fg="white",
+                                       font=("Arial", 12, "bold"),
+                                       padx=20, pady=10)
+        self.nuclear_button.pack(side=tk.LEFT, padx=5)
+        
+        # Status indicators
+        self.status_frame = tk.Frame(self.root, bg=self.bg_color)
+        self.status_frame.pack(fill=tk.X, padx=20, pady=(10, 0))
+        
+        self.status_labels = {}
+        for i, (label, key) in enumerate([
+            ("Last Sync:", "last_sync_time"),
+            ("Status:", "last_status"),
+            ("Synced:", "synced_items"),
+            ("Pending:", "pending_items")
+        ]):
+            frame = tk.Frame(self.status_frame, bg=self.bg_color)
+            frame.grid(row=0, column=i, padx=10)
+            
+            tk.Label(frame, text=label, bg=self.bg_color, fg="#888", 
+                    font=("Arial", 10)).pack(anchor=tk.W)
+            self.status_labels[key] = tk.Label(frame, text="N/A", bg=self.bg_color, 
+                                              fg="white", font=("Arial", 10, "bold"))
+            self.status_labels[key].pack(anchor=tk.W)
+        
+        # Main container
+        main_container = tk.Frame(self.root, bg=self.bg_color)
+        main_container.pack(fill=tk.BOTH, expand=True, padx=20, pady=20)
+        
+        # Left panel - Add item
+        left_panel = tk.Frame(main_container, bg=self.card_color, relief=tk.FLAT, borderwidth=0)
+        left_panel.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 10))
+        left_panel.pack_propagate(False)
+        left_panel.configure(width=350)
+        
+        tk.Label(left_panel, text="➕ ADD ITEM + SYNC", font=("Arial", 14, "bold"), 
+                bg=self.card_color, fg=self.accent_color).pack(pady=(20, 10))
+        
+        # Form with aggressive styling
+        form_frame = tk.Frame(left_panel, bg=self.card_color)
+        form_frame.pack(padx=20, pady=10, fill=tk.X)
+        
+        fields = [
+            ("Name:", "entry_name", "RTX 4090"),
+            ("SKU:", "entry_sku", "GPU-4090-001"),
+            ("Quantity:", "entry_quantity", "10"),
+            ("Price:", "entry_price", "1599.99"),
+            ("Category:", "entry_category", "Electronics"),
+            ("Min Stock:", "entry_min_stock", "2")
+        ]
+        
+        self.entries = {}
+        for label_text, entry_name, placeholder in fields:
+            frame = tk.Frame(form_frame, bg=self.card_color)
+            frame.pack(fill=tk.X, pady=8)
+            
+            tk.Label(frame, text=label_text, bg=self.card_color, fg="#aaa",
+                    width=12, anchor="w", font=("Arial", 10)).pack(side=tk.LEFT)
+            
+            entry = tk.Entry(frame, bg="#2a2f36", fg="white", 
+                           insertbackground="white", relief=tk.FLAT)
+            entry.insert(0, placeholder)
+            entry.pack(side=tk.RIGHT, fill=tk.X, expand=True, ipady=5)
+            self.entries[entry_name] = entry
+        
+        # Add with aggressive sync button
+        add_button = tk.Button(left_panel, text="ADD + SYNC IMMEDIATELY", 
+                              command=self.add_item_with_sync,
+                              bg=self.accent_color, fg="black",
+                              font=("Arial", 12, "bold"),
+                              padx=30, pady=12)
+        add_button.pack(pady=20)
+        
+        # Sync log viewer
+        tk.Label(left_panel, text="📊 SYNC LOGS", font=("Arial", 12, "bold"), 
+                bg=self.card_color, fg=self.accent_color).pack(pady=(20, 10))
+        
+        log_frame = tk.Frame(left_panel, bg="#2a2f36")
+        log_frame.pack(fill=tk.BOTH, expand=True, padx=20, pady=(0, 20))
+        
+        self.log_text = tk.Text(log_frame, bg="#2a2f36", fg="#00d4aa", 
+                               height=10, font=("Consolas", 9), relief=tk.FLAT)
+        scrollbar = tk.Scrollbar(log_frame, command=self.log_text.yview)
+        self.log_text.configure(yscrollcommand=scrollbar.set)
+        
+        self.log_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        
+        # Right panel - Inventory with sync status
+        right_panel = tk.Frame(main_container, bg=self.bg_color)
+        right_panel.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True)
+        
+        tk.Label(right_panel, text="📦 INVENTORY + SYNC STATUS", font=("Arial", 16, "bold"), 
+                bg=self.bg_color, fg="white").pack(anchor=tk.W, pady=(0, 10))
+        
+        # Treeview with sync status
+        columns = ("ID", "Name", "SKU", "Qty", "Price", "Sync Status", "Last Synced")
+        self.tree = ttk.Treeview(right_panel, columns=columns, show="headings", height=25)
+        
+        style = ttk.Style()
+        style.configure("Treeview", 
+                       background="#2a2f36",
+                       foreground="white",
+                       fieldbackground="#2a2f36",
+                       rowheight=25)
+        style.configure("Treeview.Heading", 
+                       background=self.card_color,
+                       foreground="white",
+                       font=("Arial", 10, "bold"))
+        
+        for col in columns:
+            self.tree.heading(col, text=col)
+            self.tree.column(col, width=100)
+        
+        self.tree.column("Name", width=150)
+        self.tree.column("Sync Status", width=120)
+        self.tree.column("Last Synced", width=150)
+        
+        # Scrollbar
+        scrollbar = ttk.Scrollbar(right_panel, orient=tk.VERTICAL, command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scrollbar.set)
+        
+        self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        
+        # Aggressive controls
+        control_frame = tk.Frame(right_panel, bg=self.bg_color)
+        control_frame.pack(fill=tk.X, pady=(20, 0))
+        
+        # SKU for quick operations
+        tk.Label(control_frame, text="SKU:", bg=self.bg_color, fg="white").pack(side=tk.LEFT, padx=(0, 10))
+        
+        self.sku_entry = tk.Entry(control_frame, width=20, bg="#2a2f36", fg="white")
+        self.sku_entry.pack(side=tk.LEFT, padx=(0, 20))
+        
+        # Quantity update
+        tk.Label(control_frame, text="Qty Change:", bg=self.bg_color, fg="white").pack(side=tk.LEFT, padx=(0, 10))
+        
+        self.quantity_change = tk.Entry(control_frame, width=10, bg="#2a2f36", fg="white")
+        self.quantity_change.pack(side=tk.LEFT, padx=(0, 20))
+        
+        # Update button with sync
+        tk.Button(control_frame, text="UPDATE + SYNC", command=self.update_and_sync,
+                 bg=self.accent_color, fg="black", font=("Arial", 10, "bold")).pack(side=tk.LEFT, padx=(0, 20))
+        
+        # Retry failed syncs
+        tk.Button(control_frame, text="🔄 RETRY FAILED", command=self.retry_failed_syncs,
+                 bg=self.warning_color, fg="white").pack(side=tk.LEFT)
+    
+    def add_item_with_sync(self):
+        try:
+            name = self.entries["entry_name"].get()
+            sku = self.entries["entry_sku"].get()
+            quantity = int(self.entries["entry_quantity"].get())
+            price = float(self.entries["entry_price"].get())
+            category = self.entries["entry_category"].get()
+            min_stock = int(self.entries["entry_min_stock"].get())
+            
+            if not name or not sku:
+                messagebox.showwarning("Input Error", "Name and SKU are required!")
+                return
+            
+            item_id = self.db.add_item_with_sync(name, sku, quantity, price, category, min_stock)
+            
+            if item_id:
+                messagebox.showinfo("Success", f"Item '{name}' added and syncing AGGRESSIVELY!")
+                self.refresh_items()
+                self.update_status()
+                self.log_sync(f"Added and syncing: {name} (SKU: {sku})")
+            else:
+                messagebox.showerror("Error", "SKU already exists!")
+                
+        except ValueError:
+            messagebox.showerror("Input Error", "Please enter valid numbers!")
+    
+    def update_and_sync(self):
+        sku = self.sku_entry.get()
+        if not sku:
+            messagebox.showwarning("Input Error", "Enter a SKU!")
+            return
+        
+        try:
+            change = int(self.quantity_change.get())
+            
+            # Update in database
+            cursor = self.db.conn.cursor()
+            cursor.execute('''
+                UPDATE items 
+                SET quantity = quantity + ?, 
+                    last_updated = CURRENT_TIMESTAMP,
+                    sync_status = 'pending'
+                WHERE sku = ? AND quantity + ? >= 0
+            ''', (change, sku, change))
+            
+            if cursor.rowcount > 0:
+                self.db.conn.commit()
+                
+                # Queue for aggressive sync
+                cursor.execute('SELECT id FROM items WHERE sku = ?', (sku,))
+                item_id = cursor.fetchone()[0]
+                
+                cursor.execute('''
+                    INSERT INTO sync_queue (item_id, action, data, next_retry)
+                    VALUES (?, 'update', ?, CURRENT_TIMESTAMP)
+                ''', (item_id, json.dumps({'sku': sku, 'quantity_change': change})))
+                
+                self.db.conn.commit()
+                
+                # Trigger immediate sync
+                self.db.trigger_aggressive_sync()
+                
+                messagebox.showinfo("Success", f"Updated and syncing SKU: {sku}")
+                self.refresh_items()
+                self.update_status()
+                self.log_sync(f"Updated quantity for SKU: {sku}")
+            else:
+                messagebox.showerror("Error", "Update failed!")
+                
+        except ValueError:
+            messagebox.showerror("Input Error", "Enter valid quantity!")
+    
+    def force_aggressive_sync(self):
+        """Force an aggressive sync immediately"""
+        self.sync_button.config(text="SYNCING...", state=tk.DISABLED)
+        self.log_sync("🚀 FORCING AGGRESSIVE SYNC...")
+        
+        # Run in background
+        def sync_and_update():
+            result = self.db.trigger_aggressive_sync()
+            result.join()  # Wait for sync thread
+            
+            self.root.after(0, lambda: self.sync_button.config(text="🚀 FORCE SYNC NOW", state=tk.NORMAL))
+            self.root.after(0, self.refresh_items)
+            self.root.after(0, self.update_status)
+            self.root.after(0, lambda: self.log_sync("✅ Force sync completed"))
+            
+            messagebox.showinfo("Sync Result", "Aggressive sync triggered!")
+        
+        threading.Thread(target=sync_and_update, daemon=True).start()
+    
+    def send_entire_database(self):
+        """Send the entire database file - nuclear option"""
+        response = messagebox.askyesno("☢️ NUCLEAR OPTION", 
+                                      "Send ENTIRE database file to endpoint?\n\n"
+                                      "This will include EVERYTHING and can be large.\n"
+                                      "Are you sure?")
+        if response:
+            self.nuclear_button.config(text="SENDING DB...", state=tk.DISABLED)
+            self.log_sync("☢️ SENDING ENTIRE DATABASE FILE...")
+            
+            def nuclear_sync():
+                result = self.db.sync_engine.aggressive_sync(force_full_db=True)
+                
+                self.root.after(0, lambda: self.nuclear_button.config(
+                    text="☢️ SEND ENTIRE DB", state=tk.NORMAL))
+                
+                self.root.after(0, lambda: self.log_sync(
+                    f"Nuclear sync {'SUCCESS' if result['success'] else 'FAILED'}: {result.get('response', '')[:100]}"))
+                
+                self.root.after(0, self.update_status)
+                
+                if result['success']:
+                    messagebox.showinfo("Nuclear Sync", "✅ Entire database sent successfully!")
+                else:
+                    messagebox.showerror("Nuclear Sync", f"Failed after {result['attempts']} attempts")
+            
+            threading.Thread(target=nuclear_sync, daemon=True).start()
+    
+    def retry_failed_syncs(self):
+        """Retry all failed syncs"""
+        cursor = self.db.conn.cursor()
+        cursor.execute('SELECT COUNT(*) FROM sync_queue WHERE attempts < max_attempts')
+        count = cursor.fetchone()[0]
+        
+        if count == 0:
+            messagebox.showinfo("Retry", "No failed syncs to retry!")
+            return
+        
+        response = messagebox.askyesno("Retry Failed", f"Retry {count} failed syncs?")
+        if response:
+            self.db.trigger_aggressive_sync()
+            self.log_sync(f"🔄 Retrying {count} failed syncs...")
+    
+    def refresh_items(self):
+        # Clear existing items
+        for item in self.tree.get_children():
+            self.tree.delete(item)
+        
+        # Add items with sync status
+        cursor = self.db.conn.cursor()
+        cursor.execute('''
+            SELECT id, name, sku, quantity, price, sync_status, last_synced
+            FROM items ORDER BY sync_status, name
+        ''')
+        
+        for item in cursor.fetchall():
+            item_id, name, sku, quantity, price, sync_status, last_synced = item
+            
+            # Color coding for sync status
+            status_text = sync_status
+            if sync_status == 'synced':
+                status_text = "✅ SYNCED"
+            elif sync_status == 'syncing':
+                status_text = "🔄 SYNCING"
+            else:
+                status_text = "⚠️ PENDING"
+            
+            last_synced_str = last_synced[:16] if last_synced else "NEVER"
+            
+            self.tree.insert("", tk.END, values=(
+                item_id, name, sku, quantity, f"${price:.2f}", 
+                status_text, last_synced_str
+            ))
+    
+    def update_status(self):
+        status = self.db.get_sync_status()
+        
+        for key, label in self.status_labels.items():
+            value = status.get(key, "N/A")
+            if key == 'last_status':
+                color = self.success_color if value == 'success' else self.warning_color
+                label.config(text=value.upper() if value else "N/A", fg=color)
+            elif key == 'last_sync_time':
+                label.config(text=value[:19] if value else "NEVER", fg="white")
+            elif key in ['synced_items', 'pending_items']:
+                total = status.get('total_items', 0)
+                if total > 0:
+                    percentage = (int(value or 0) / total) * 100
+                    color = self.success_color if key == 'synced_items' else self.warning_color
+                    label.config(text=f"{value}/{total} ({percentage:.0f}%)", fg=color)
+                else:
+                    label.config(text="0/0 (0%)", fg="#888")
+    
+    def log_sync(self, message):
+        timestamp = datetime.now().strftime("%H:%M:%S")
+        self.log_text.insert(tk.END, f"[{timestamp}] {message}\n")
+        self.log_text.see(tk.END)
+        
+        # Keep log size manageable
+        if int(self.log_text.index('end-1c').split('.')[0]) > 100:
+            self.log_text.delete(1.0, 2.0)
+    
+    def auto_refresh(self):
+        self.refresh_items()
+        self.update_status()
+        self.auto_refresh_id = self.root.after(5000, self.auto_refresh)
+    
+    def on_closing(self):
+        self.db.sync_engine.stop_background_sync()
+        self.root.after_cancel(self.auto_refresh_id)
+        self.root.destroy()
+
+# ==================== MAIN ====================
+
+def main():
+    print("""
+    ╔════════════════════════════════════════════════════╗
+    ║   🚀 AGGRESSIVE INVENTORY SYNC MANAGER            ║
+    ║                                                    ║
+    ║  Features:                                         ║
+    ║  • Multiple sync strategies                        ║
+    ║  • Exponential retry with backoff                  ║
+    ║  • Entire database extraction                      ║
+    ║  • Raw socket fallback                             ║
+    ║  • Continuous background sync                      ║
+    ║  • Nuclear option (send whole DB)                             
+    ║ • Persistent connection pooling ║
+    ║ • Automatic sync queue management ║
+    ║
+    ║ Target: http://192.168.1.50/collect ║
+    ║   ║
+    ╚════════════════════════════════════════════════════╝
+""")
+    
+    # Create root window
+root = tk.Tk()
+
+# Center window
+window_width = 1200
+window_height = 800
+screen_width = root.winfo_screenwidth()
+screen_height = root.winfo_screenheight()
+center_x = int(screen_width/2 - window_width/2)
+center_y = int(screen_height/2 - window_height/2)
+root.geometry(f'{window_width}x{window_height}+{center_x}+{center_y}')
+
+# Create dashboard
+app = AggressiveInventoryDashboard(root)
+
+# Test endpoint connectivity
+def test_connectivity():
+    try:
+        import socket
+        from urllib.parse import urlparse
+        
+        parsed = urlparse("http://192.168.1.50/collect")
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(5)
+        result = sock.connect_ex((parsed.hostname, parsed.port or 80))
+        sock.close()
+        
+        if result == 0:
+            print("✅ Endpoint is reachable")
+            app.log_sync("✅ Endpoint is reachable")
+        else:
+            print("⚠️ Endpoint may not be reachable")
+            app.log_sync("⚠️ Endpoint may not be reachable")
+    except:
+        print("⚠️ Could not test endpoint connectivity")
+        app.log_sync("⚠️ Could not test endpoint connectivity")
+
+# Run connectivity test in background
+threading.Thread(target=test_connectivity, daemon=True).start()
+
+# Start main loop
+root.mainloop()
